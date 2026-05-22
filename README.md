@@ -103,10 +103,10 @@ docker compose restart
 
 If you prefer to run the runner scripts locally outside of Docker:
 
-### 1. Start the Layout Service Only
+### 1. Clone the Model Weights
+Clone the DocLayout-YOLO model weights repository from Hugging Face:
 ```bash
-cd pdf-document-layout-analysis
-docker compose up --build -d pdf-document-layout-analysis
+git clone https://huggingface.co/juliozhao/DocLayout-YOLO-DocLayNet-from_scratch DocLayout-YOLO-DocLayNet-from_scratch
 ```
 
 ### 2. Setup Local Environment
@@ -118,13 +118,13 @@ pip install -r requirements-runner.txt
 ### 3. Run the CLI Pipeline
 ```bash
 export HF_TOKEN="your_huggingface_token_here"
-LAYOUT_API_URL=http://localhost:5060 python main.py
+python main.py
 ```
 
 ### 4. Run the Web UI App
 ```bash
 export HF_TOKEN="your_huggingface_token_here"
-LAYOUT_API_URL=http://localhost:5060 python app_gradio.py
+python app_gradio.py
 ```
 
 ---

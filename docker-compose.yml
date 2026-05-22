@@ -11,8 +11,9 @@ services:
     environment:
       - HF_TOKEN=${HF_TOKEN}
     volumes:
-      - ./layout_output:/workspace/layout_output
-      - ./input.pdf:/workspace/input.pdf
+      - ./layout_output:/app/layout_output
+      - ./input.pdf:/app/input.pdf
+      - ./models:/app/models
     deploy:
       resources:
         reservations:
@@ -32,8 +33,9 @@ services:
     environment:
       - HF_TOKEN=${HF_TOKEN}
     volumes:
-      - ./layout_output:/workspace/layout_output
-      - ./input.pdf:/workspace/input.pdf
+      - ./layout_output:/app/layout_output
+      - ./input.pdf:/app/input.pdf
+      - ./models:/app/models
     deploy:
       resources:
         reservations:

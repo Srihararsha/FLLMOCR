@@ -28,14 +28,12 @@ HAS_VLM = HAS_MAIN and hasattr(main, 'vlm_model') and main.vlm_model is not None
 OCR_DEVICE = main.OCR_DEVICE if HAS_MAIN and hasattr(main, 'OCR_DEVICE') else "unknown"
 
 def check_backend_status():
-    api_url = os.environ.get("LAYOUT_API_URL", "http://localhost:5060")
-    try:
-        r = requests.get(f"{api_url}/info", timeout=3)
-        if r.status_code == 200:
-            return f"🟢 Connected to layout-service ({api_url})"
-    except Exception:
-        pass
-    return f"🔴 Cannot connect to layout-service ({api_url})"
+    model_path = os.path.join(os.path.dirname(__file__), "DocLayout-YOLO-DocLayNet-from_scratch", "doclayout_yolo_doclaynet_imgsz1120_from_scratch.pt")
+    if not os.path.exists(model_path):
+        model_path = "doclayout_yolo_doclaynet_imgsz1120_from_scratch.pt"
+    if os.path.exists(model_path):
+        return f"🟢 Local DocLayout-YOLO model available ({model_path})"
+    return f"🔴 Local DocLayout-YOLO model NOT found ({model_path})"
 
 def get_system_info():
     info = []
@@ -51,8 +49,10 @@ def get_system_info():
             info.append(f"💾 GPU Query Error: {e}")
     
     # Models status
+    has_layout_loaded = HAS_MAIN and getattr(main, 'layout_model', None) is not None
     has_clip_loaded = HAS_MAIN and getattr(main, 'clip_model', None) is not None
     has_vlm_loaded = HAS_MAIN and getattr(main, 'vlm_model', None) is not None
+    info.append(f"🎯 DocLayout-YOLO Model: {'✅ Loaded' if has_layout_loaded else '⏳ Lazy-loaded (on-demand)'}")
     info.append(f"🎨 CLIP Model: {'✅ Loaded' if has_clip_loaded else '⏳ Lazy-loaded (on-demand)'}")
     info.append(f"👁️ Gemma VLM OCR Model: {'✅ Loaded' if has_vlm_loaded else '⏳ Lazy-loaded (on-demand)'}")
     if has_vlm_loaded:
@@ -60,7 +60,7 @@ def get_system_info():
         info.append(f"⚙️ VLM OCR Running Device: {ocr_dev}")
     
     # Environment
-    info.append(f"🌐 Layout Service Status: {check_backend_status()}")
+    info.append(f"🌐 Layout Engine Status: {check_backend_status()}")
     hf_token_set = "✅ Yes (Length: {})".format(len(os.environ.get("HF_TOKEN", ""))) if os.environ.get("HF_TOKEN") else "❌ No (Hugging Face OCR model might fail if not cached)"
     info.append(f"🔑 HuggingFace Token: {hf_token_set}")
     
@@ -79,31 +79,14 @@ def process_pdf(pdf_file, zoom, merge_threshold, run_clip, run_ocr, progress=gr.
     
     progress(0, desc="Starting PDF Processing...")
     
-    # Step 1: Layout Analysis via Huridocs API
-    layout_api_url = os.environ.get("LAYOUT_API_URL", "http://layout-service:5060" if os.path.exists("/.dockerenv") else "http://localhost:5060")
-    progress(0.1, desc="Calling Huridocs Layout Analysis service...")
-    
+    # Step 1: Lazy load models once and convert PDF to images
+    progress(0.1, desc="Loading layout model...")
     try:
-        with open(pdf_file.name, "rb") as f:
-            files = {"file": f}
-            # Using fast=False for high accuracy VGT model
-            response = requests.post(layout_api_url, files=files, data={"fast": "false"}, timeout=300)
-        if response.status_code != 200:
-            raise gr.Error(f"Error calling layout service: {response.status_code} - {response.text}")
-        all_segments = response.json()
+        main.load_layout_model()
     except Exception as e:
-        raise gr.Error(f"Error communicating with layout service: {e}. Make sure layout-service is running.")
+        raise gr.Error(f"Error loading local DocLayout-YOLO model: {e}")
         
-    # Group segments by page number
-    segments_by_page = {}
-    for seg in all_segments:
-        page_num = seg.get("page_number", 1)
-        if page_num not in segments_by_page:
-            segments_by_page[page_num] = []
-        segments_by_page[page_num].append(seg)
-        
-    # Step 2: Convert PDF to images
-    progress(0.2, desc="Converting PDF pages to images...")
+    progress(0.15, desc="Converting PDF pages to images...")
     try:
         pages = main.pdf_to_images(pdf_file.name, zoom=zoom)
     except Exception as e:
@@ -114,153 +97,29 @@ def process_pdf(pdf_file, zoom, merge_threshold, run_clip, run_ocr, progress=gr.
     annotated_image_paths = []
     
     # Lazy load requested models once
-    has_clip = False
     if run_clip:
-        progress(0.22, desc="Loading CLIP classification model...")
-        c_model, c_processor = main.load_clip()
-        has_clip = c_model is not None and c_processor is not None
+        progress(0.2, desc="Loading CLIP classification model...")
+        main.load_clip()
         
-    has_vlm = False
     if run_ocr:
-        progress(0.24, desc="Loading Gemma VLM OCR model...")
-        v_model, v_processor = main.load_vlm()
-        has_vlm = v_model is not None and v_processor is not None
+        progress(0.22, desc="Loading Gemma VLM OCR model...")
+        main.load_vlm()
     
     # We will process pages sequentially and report progress
     for idx, page in enumerate(pages):
         page_num = idx + 1
-        progress_val = 0.2 + (0.7 * (idx / total_pages))
+        progress_val = 0.25 + (0.65 * (idx / total_pages))
         progress(progress_val, desc=f"Processing page {page_num}/{total_pages}...")
         
-        page_segments = segments_by_page.get(page_num, [])
-        
-        # We will implement custom page analysis here to respect check-boxes and progress updates
-        pic_detections = []
-        other_detections = []
-        
-        for segment in page_segments:
-            left = segment.get("left", 0)
-            top = segment.get("top", 0)
-            width = segment.get("width", 0)
-            height = segment.get("height", 0)
-
-            # Scale coordinates from PDF points to pixel coordinates (using zoom factor)
-            x1 = int(left * zoom)
-            y1 = int(top * zoom)
-            x2 = int((left + width) * zoom)
-            y2 = int((top + height) * zoom)
-
-            img_width, img_height = page.width, page.height
-            x1 = max(0, min(x1, img_width))
-            y1 = max(0, min(y1, img_height))
-            x2 = max(0, min(x2, img_width))
-            y2 = max(0, min(y2, img_height))
-
-            if x2 <= x1 or y2 <= y1:
-                continue
-
-            raw_label = segment.get("type", "Text")
-            label = raw_label.replace(" ", "-").replace("_", "-")
-
-            det = {
-                "type": label,
-                "confidence": 1.0,
-                "bbox": [x1, y1, x2, y2]
-            }
-
-            if label == "Picture":
-                pic_detections.append(det)
-            else:
-                other_detections.append(det)
-
-        # Merge picture boxes if they are close
-        merged_pic_detections = main.merge_boxes(pic_detections, threshold=merge_threshold)
-        
-        # If run_clip is enabled, do CLIP classification
-        if run_clip and has_clip:
-            for det in merged_pic_detections:
-                x1, y1, x2, y2 = det["bbox"]
-                label = "Picture"
-                w, h = x2 - x1, y2 - y1
-                if w >= 150 and h >= 120:
-                    try:
-                        crop_img = page.crop((int(x1), int(y1), int(x2), int(y2)))
-                        if crop_img.width > 0 and crop_img.height > 0:
-                            prompts_3way = [
-                                "a photograph of a real-world object, person, face, or scenery",
-                                "a corporate logo, brand emblem, icon, trademark, or small sign",
-                                "a chart, graph, plot, or data diagram containing axes, bars, lines, or circles"
-                            ]
-                            inputs = main.clip_processor(
-                                text=prompts_3way,
-                                images=crop_img,
-                                return_tensors="pt",
-                                padding=True
-                            ).to(main.DEVICE)
-
-                            with torch.no_grad():
-                                outputs = main.clip_model(**inputs)
-                                probs = outputs.logits_per_image.softmax(dim=-1)
-
-                            idx_max = torch.argmax(probs, dim=-1).item()
-                            if idx_max == 1:
-                                label = "Logo"
-                            elif idx_max == 2:
-                                # Secondary CLIP chart classification
-                                chart_prompts = [
-                                    "a bar chart, column chart, or bar graph",
-                                    "a line chart, line graph, or trend plot",
-                                    "a pie chart, donut chart, or circular sector chart",
-                                    "a flowchart, block diagram, process chart, or system map",
-                                    "a radar chart, spider chart, or polar chart",
-                                    "a scatter plot, scatter chart, or dot plot graph"
-                                ]
-                                inputs_chart = main.clip_processor(
-                                    text=chart_prompts,
-                                    images=crop_img,
-                                    return_tensors="pt",
-                                    padding=True
-                                ).to(main.DEVICE)
-
-                                with torch.no_grad():
-                                    outputs_chart = main.clip_model(**inputs_chart)
-                                    probs_chart = outputs_chart.logits_per_image.softmax(dim=-1)
-
-                                idx_chart = torch.argmax(probs_chart, dim=-1).item()
-                                chart_labels = ["Chart (Bar)", "Chart (Line)", "Chart (Pie)", "Chart (Flow)", "Chart (Radar)", "Chart (Scatter)"]
-                                label = chart_labels[idx_chart] if idx_chart < len(chart_labels) else "Chart (Other)"
-                        det["type"] = label
-                    except Exception as clip_err:
-                        print(f"Error running CLIP reclassification: {clip_err}")
-        
-        all_detections = merged_pic_detections + other_detections
-        
-        # Bounding box refinement for charts (if CLIP runs and we found charts)
-        if run_clip and has_clip:
-            try:
-                refined_detections = main.refine_chart_bounding_boxes(page, all_detections)
-            except Exception as ref_err:
-                print(f"Error refining charts: {ref_err}")
-                refined_detections = all_detections
-        else:
-            refined_detections = all_detections
-            
-        # VLM OCR on every bounding box crop (if enabled and model is loaded)
-        if run_ocr and has_vlm:
-            print(f"Running VLM OCR on page {page_num} for {len(refined_detections)} segments...")
-            for idx_det, det in enumerate(refined_detections):
-                bx1, by1, bx2, by2 = det["bbox"]
-                try:
-                    crop_img = page.crop((bx1, by1, bx2, by2))
-                    ocr_text = main.perform_vlm_ocr(crop_img)
-                    det["text"] = ocr_text
-                except Exception as ocr_err:
-                    print(f"OCR Error: {ocr_err}")
-                    det["text"] = ""
-        else:
-            # Fallback to empty text if OCR is skipped
-            for det in refined_detections:
-                det["text"] = ""
+        # Call main.analyze_layout directly!
+        refined_detections = main.analyze_layout(
+            page,
+            page_segments=None,
+            run_clip=run_clip,
+            run_ocr=run_ocr,
+            zoom=zoom,
+            merge_threshold=merge_threshold
+        )
 
         # Draw annotations on the page image
         annotated_img_np = main.draw_annotations(page, refined_detections)

@@ -26,3 +26,7 @@ layout_output/
 .idea/
 .vscode/
 .DS_Store
+
+# Model weights and caches
+models/
+DocLayout-YOLO-DocLayNet-from_scratch/

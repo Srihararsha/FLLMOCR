@@ -7,3 +7,5 @@ opencv-python-headless
 pymupdf
 gradio
 accelerate
+ultralytics
+doclayout-yolo

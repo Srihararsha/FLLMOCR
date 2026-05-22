@@ -45,6 +45,30 @@ import torch
 from PIL import Image
 import requests
 from transformers import CLIPProcessor, CLIPModel
+from ultralytics import YOLO
+from doclayout_yolo import YOLOv10
+
+# ============================================================
+# MONKEYPATCH FOR DOCLAYOUT-YOLO
+# ============================================================
+try:
+    import torch.nn.functional as F
+    import doclayout_yolo.nn.modules.g2l_crm as g2l_crm
+
+    def patched_dilated_conv(self, x, dilation):
+        weight = self.dcv.conv.weight
+        padding = dilation * (self.k // 2)
+        x = F.conv2d(x, weight, stride=1, padding=padding, dilation=dilation)
+        if hasattr(self.dcv, "bn"):
+            x = self.dcv.bn(x)
+        if hasattr(self.dcv, "act"):
+            x = self.dcv.act(x)
+        return x
+
+    g2l_crm.DilatedBlock.dilated_conv = patched_dilated_conv
+    print("Successfully monkeypatched doclayout_yolo.nn.modules.g2l_crm.CRM.dilated_conv (via DilatedBlock)")
+except Exception as e:
+    print(f"Note: doclayout_yolo monkeypatch not applied: {e}")
 
 # ============================================================
 # CONFIG
@@ -67,8 +91,20 @@ print(f"Using device: {DEVICE}")
 # LAZY MODEL INITIALIZATION
 # ============================================================
 
+layout_model = None
 clip_model = None
 clip_processor = None
+
+def load_layout_model():
+    global layout_model
+    if layout_model is None:
+        model_path = os.path.join(os.path.dirname(__file__), "DocLayout-YOLO-DocLayNet-from_scratch", "doclayout_yolo_doclaynet_imgsz1120_from_scratch.pt")
+        if not os.path.exists(model_path):
+            model_path = "doclayout_yolo_doclaynet_imgsz1120_from_scratch.pt"
+        print(f"Loading local YOLO layout model from {model_path}...")
+        layout_model = YOLOv10(model_path)
+        print("Local YOLO layout model loaded successfully.")
+    return layout_model
 
 def load_clip():
     global clip_model, clip_processor
@@ -404,148 +440,176 @@ def refine_chart_bounding_boxes(pil_image, detections):
 # ANALYZE LAYOUT
 # ============================================================
 
-def analyze_layout(pil_image, page_segments):
-    load_clip()
-    load_vlm()
+def analyze_layout(pil_image, page_segments=None, run_clip=True, run_ocr=True, zoom=2.0, merge_threshold=80):
+    if run_clip:
+        load_clip()
+    if run_ocr:
+        load_vlm()
     pic_detections = []
     other_detections = []
 
-    for segment in page_segments:
-        left = segment.get("left", 0)
-        top = segment.get("top", 0)
-        width = segment.get("width", 0)
-        height = segment.get("height", 0)
+    if page_segments is None:
+        model = load_layout_model()
+        results = model.predict(pil_image, imgsz=1120, conf=0.2, device=DEVICE)
+        for r in results:
+            boxes = r.boxes
+            for box in boxes:
+                xyxy = box.xyxy[0].cpu().numpy().tolist()
+                conf = float(box.conf[0].cpu().item())
+                cls_id = int(box.cls[0].cpu().item())
+                label = CLASS_NAMES.get(cls_id, "Text")
+                label = label.replace(" ", "-").replace("_", "-")
+                det = {
+                    "type": label,
+                    "confidence": conf,
+                    "bbox": [int(xyxy[0]), int(xyxy[1]), int(xyxy[2]), int(xyxy[3])]
+                }
+                if label == "Picture":
+                    pic_detections.append(det)
+                else:
+                    other_detections.append(det)
+    else:
+        for segment in page_segments:
+            left = segment.get("left", 0)
+            top = segment.get("top", 0)
+            width = segment.get("width", 0)
+            height = segment.get("height", 0)
 
-        # Scale coordinates from PDF points to pixel coordinates (zoom=2)
-        x1 = int(left * 2)
-        y1 = int(top * 2)
-        x2 = int((left + width) * 2)
-        y2 = int((top + height) * 2)
+            # Scale coordinates from PDF points to pixel coordinates
+            x1 = int(left * zoom)
+            y1 = int(top * zoom)
+            x2 = int((left + width) * zoom)
+            y2 = int((top + height) * zoom)
 
-        # Normalize coordinates to fit inside the image dimensions
-        img_width, img_height = pil_image.width, pil_image.height
-        x1 = max(0, min(x1, img_width))
-        y1 = max(0, min(y1, img_height))
-        x2 = max(0, min(x2, img_width))
-        y2 = max(0, min(y2, img_height))
+            img_width, img_height = pil_image.width, pil_image.height
+            x1 = max(0, min(x1, img_width))
+            y1 = max(0, min(y1, img_height))
+            x2 = max(0, min(x2, img_width))
+            y2 = max(0, min(y2, img_height))
 
-        # Ensure boxes have non-zero area
-        if x2 <= x1 or y2 <= y1:
-            continue
+            if x2 <= x1 or y2 <= y1:
+                continue
 
-        raw_label = segment.get("type", "Text")
-        # Normalize labels to match CLASS_NAMES (replacing space/underscore with hyphen)
-        label = raw_label.replace(" ", "-").replace("_", "-")
+            raw_label = segment.get("type", "Text")
+            label = raw_label.replace(" ", "-").replace("_", "-")
 
-        det = {
-            "type": label,
-            "confidence": 1.0,
-            "bbox": [x1, y1, x2, y2]
-        }
+            det = {
+                "type": label,
+                "confidence": 1.0,
+                "bbox": [x1, y1, x2, y2]
+            }
 
-        if label == "Picture":
-            pic_detections.append(det)
-        else:
-            other_detections.append(det)
+            if label == "Picture":
+                pic_detections.append(det)
+            else:
+                other_detections.append(det)
 
-    merged_pic_detections = merge_boxes(pic_detections, threshold=80)
+    merged_pic_detections = merge_boxes(pic_detections, threshold=merge_threshold)
     if len(pic_detections) > len(merged_pic_detections):
         print(f"Merged picture boxes: {len(pic_detections)} -> {len(merged_pic_detections)}")
 
-    for det in merged_pic_detections:
-        x1, y1, x2, y2 = det["bbox"]
-        label = "Picture"
+    if run_clip and clip_model is not None and clip_processor is not None:
+        for det in merged_pic_detections:
+            x1, y1, x2, y2 = det["bbox"]
+            label = "Picture"
 
-        width = x2 - x1
-        height = y2 - y1
+            width = x2 - x1
+            height = y2 - y1
 
-        if width >= 150 and height >= 120:
-            try:
-                crop_img = pil_image.crop((int(x1), int(y1), int(x2), int(y2)))
-                if crop_img.width > 0 and crop_img.height > 0:
-                    prompts_3way = [
-                        "a photograph of a real-world object, person, face, or scenery",
-                        "a corporate logo, brand emblem, icon, trademark, or small sign",
-                        "a chart, graph, plot, or data diagram containing axes, bars, lines, or circles"
-                    ]
-                    inputs = clip_processor(
-                        text=prompts_3way,
-                        images=crop_img,
-                        return_tensors="pt",
-                        padding=True
-                    ).to(DEVICE)
-
-                    with torch.no_grad():
-                        outputs = clip_model(**inputs)
-                        logits_per_image = outputs.logits_per_image
-                        probs = logits_per_image.softmax(dim=-1)
-
-                    idx_max = torch.argmax(probs, dim=-1).item()
-                    if idx_max == 1:
-                        label = "Logo"
-                        print(f"-> CLIP reclassified picture to Logo (prob: {probs[0][1].item():.2f}) at bbox [{int(x1)}, {int(y1)}, {int(x2)}, {int(y2)}]")
-                    elif idx_max == 2:
-                        # Secondary CLIP classification including radar and scatter charts
-                        chart_prompts = [
-                            "a bar chart, column chart, or bar graph",
-                            "a line chart, line graph, or trend plot",
-                            "a pie chart, donut chart, or circular sector chart",
-                            "a flowchart, block diagram, process chart, or system map",
-                            "a radar chart, spider chart, or polar chart",
-                            "a scatter plot, scatter chart, or dot plot graph"
+            if width >= 150 and height >= 120:
+                try:
+                    crop_img = pil_image.crop((int(x1), int(y1), int(x2), int(y2)))
+                    if crop_img.width > 0 and crop_img.height > 0:
+                        prompts_3way = [
+                            "a photograph of a real-world object, person, face, or scenery",
+                            "a corporate logo, brand emblem, icon, trademark, or small sign",
+                            "a chart, graph, plot, or data diagram containing axes, bars, lines, or circles"
                         ]
-                        inputs_chart = clip_processor(
-                            text=chart_prompts,
+                        inputs = clip_processor(
+                            text=prompts_3way,
                             images=crop_img,
                             return_tensors="pt",
                             padding=True
                         ).to(DEVICE)
 
                         with torch.no_grad():
-                            outputs_chart = clip_model(**inputs_chart)
-                            logits_chart = outputs_chart.logits_per_image
-                            probs_chart = logits_chart.softmax(dim=-1)
+                            outputs = clip_model(**inputs)
+                            logits_per_image = outputs.logits_per_image
+                            probs = logits_per_image.softmax(dim=-1)
 
-                        idx_chart = torch.argmax(probs_chart, dim=-1).item()
-                        if idx_chart == 0:
-                            label = "Chart (Bar)"
-                        elif idx_chart == 1:
-                            label = "Chart (Line)"
-                        elif idx_chart == 2:
-                            label = "Chart (Pie)"
-                        elif idx_chart == 3:
-                            label = "Chart (Flow)"
-                        elif idx_chart == 4:
-                            label = "Chart (Radar)"
-                        elif idx_chart == 5:
-                            label = "Chart (Scatter)"
-                        else:
-                            label = "Chart (Other)"
+                        idx_max = torch.argmax(probs, dim=-1).item()
+                        if idx_max == 1:
+                            label = "Logo"
+                            print(f"-> CLIP reclassified picture to Logo (prob: {probs[0][1].item():.2f}) at bbox [{int(x1)}, {int(y1)}, {int(x2)}, {int(y2)}]")
+                        elif idx_max == 2:
+                            # Secondary CLIP classification including radar and scatter charts
+                            chart_prompts = [
+                                "a bar chart, column chart, or bar graph",
+                                "a line chart, line graph, or trend plot",
+                                "a pie chart, donut chart, or circular sector chart",
+                                "a flowchart, block diagram, process chart, or system map",
+                                "a radar chart, spider chart, or polar chart",
+                                "a scatter plot, scatter chart, or dot plot graph"
+                            ]
+                            inputs_chart = clip_processor(
+                                text=chart_prompts,
+                                images=crop_img,
+                                return_tensors="pt",
+                                padding=True
+                            ).to(DEVICE)
 
-                        print(f"-> CLIP reclassified picture to {label} (prob: {probs_chart[0][idx_chart].item():.2f}) at bbox [{int(x1)}, {int(y1)}, {int(x2)}, {int(y2)}]")
-            except Exception as e:
-                print(f"Error running CLIP classification: {e}")
+                            with torch.no_grad():
+                                outputs_chart = clip_model(**inputs_chart)
+                                logits_chart = outputs_chart.logits_per_image
+                                probs_chart = logits_chart.softmax(dim=-1)
 
-        det["type"] = label
+                            idx_chart = torch.argmax(probs_chart, dim=-1).item()
+                            if idx_chart == 0:
+                                label = "Chart (Bar)"
+                            elif idx_chart == 1:
+                                label = "Chart (Line)"
+                            elif idx_chart == 2:
+                                label = "Chart (Pie)"
+                            elif idx_chart == 3:
+                                label = "Chart (Flow)"
+                            elif idx_chart == 4:
+                                label = "Chart (Radar)"
+                            elif idx_chart == 5:
+                                label = "Chart (Scatter)"
+                            else:
+                                label = "Chart (Other)"
+
+                            print(f"-> CLIP reclassified picture to {label} (prob: {probs_chart[0][idx_chart].item():.2f}) at bbox [{int(x1)}, {int(y1)}, {int(x2)}, {int(y2)}]")
+                except Exception as e:
+                    print(f"Error running CLIP classification: {e}")
+
+            det["type"] = label
 
     # Combine detections to refine bounding boxes
     all_detections = merged_pic_detections + other_detections
-    refined_detections = refine_chart_bounding_boxes(pil_image, all_detections)
+    if run_clip and clip_model is not None and clip_processor is not None:
+        refined_detections = refine_chart_bounding_boxes(pil_image, all_detections)
+    else:
+        refined_detections = all_detections
     
     # Perform VLM OCR on every bounding box crop
-    print(f"Performing VLM OCR on {len(refined_detections)} bounding boxes...")
-    for idx, det in enumerate(refined_detections):
-        bx1, by1, bx2, by2 = det["bbox"]
-        try:
-            crop_img = pil_image.crop((bx1, by1, bx2, by2))
-            ocr_text = perform_vlm_ocr(crop_img)
-            det["text"] = ocr_text
-            if ocr_text:
-                print(f"-> Box {idx+1}/{len(refined_detections)} [{det['type']}]: {ocr_text[:60]}...")
-            else:
-                print(f"-> Box {idx+1}/{len(refined_detections)} [{det['type']}]: No text extracted.")
-        except Exception as ocr_err:
-            print(f"Error transcribing box {idx+1}: {ocr_err}")
+    if run_ocr and vlm_model is not None and vlm_processor is not None:
+        print(f"Performing VLM OCR on {len(refined_detections)} bounding boxes...")
+        for idx, det in enumerate(refined_detections):
+            bx1, by1, bx2, by2 = det["bbox"]
+            try:
+                crop_img = pil_image.crop((bx1, by1, bx2, by2))
+                ocr_text = perform_vlm_ocr(crop_img)
+                det["text"] = ocr_text
+                if ocr_text:
+                    print(f"-> Box {idx+1}/{len(refined_detections)} [{det['type']}]: {ocr_text[:60]}...")
+                else:
+                    print(f"-> Box {idx+1}/{len(refined_detections)} [{det['type']}]: No text extracted.")
+            except Exception as ocr_err:
+                print(f"Error transcribing box {idx+1}: {ocr_err}")
+                det["text"] = ""
+    else:
+        for det in refined_detections:
             det["text"] = ""
     
     return refined_detections
@@ -621,31 +685,6 @@ def main():
         print(f"PDF not found: {PDF_PATH}")
         return
 
-    # Call Huridocs layout service first
-    print("Calling Huridocs Layout Analysis service...")
-    try:
-        with open(PDF_PATH, "rb") as f:
-            files = {"file": f}
-            # Using fast=False for high accuracy VGT model
-            layout_api_url = os.environ.get("LAYOUT_API_URL", "http://localhost:5060")
-            response = requests.post(layout_api_url, files=files, data={"fast": "false"})
-        if response.status_code != 200:
-            print(f"Error calling layout service: {response.status_code} - {response.text}")
-            return
-        all_segments = response.json()
-        print(f"Layout analysis completed. Received {len(all_segments)} segments.")
-    except Exception as e:
-        print(f"Error communicating with layout service: {e}")
-        return
-
-    # Group segments by page number (1-indexed)
-    segments_by_page = {}
-    for seg in all_segments:
-        page_num = seg.get("page_number", 1)
-        if page_num not in segments_by_page:
-            segments_by_page[page_num] = []
-        segments_by_page[page_num].append(seg)
-
     print("Converting PDF to images...")
 
     pages = pdf_to_images(PDF_PATH)
@@ -659,8 +698,7 @@ def main():
         page_num = idx + 1
         print(f"\nProcessing page {page_num}/{len(pages)}")
 
-        page_segments = segments_by_page.get(page_num, [])
-        detections = analyze_layout(page, page_segments)
+        detections = analyze_layout(page, None)
 
         all_results.append({
             "page": page_num,

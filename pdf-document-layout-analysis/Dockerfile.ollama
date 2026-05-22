@@ -1,8 +1,0 @@
-FROM ollama/ollama:latest
-
-ENV OLLAMA_HOST=0.0.0.0:11434
-
-EXPOSE 11434
-
-HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD OLLAMA_HOST=http://127.0.0.1:11434 ollama list || exit 1
