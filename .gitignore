@@ -1,0 +1,28 @@
+# Virtual environment
+venv/
+.venv/
+env/
+
+# Python cache files
+__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.pyd
+**/__pycache__/
+
+# Output and local test files
+layout_output/
+*.pdf
+
+# Cache and environment files
+.cache/
+.env
+.env.*
+.docker.gpu.env
+.git_bak/
+**/.git_bak/
+
+# IDE / System files
+.idea/
+.vscode/
+.DS_Store

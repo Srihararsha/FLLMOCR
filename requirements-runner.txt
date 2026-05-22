@@ -1,0 +1,9 @@
+requests
+torch
+torchvision
+transformers
+Pillow
+opencv-python-headless
+pymupdf
+gradio
+accelerate

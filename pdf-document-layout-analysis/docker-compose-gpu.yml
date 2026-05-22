@@ -1,0 +1,70 @@
+services:
+  ollama-gpu:
+    extends:
+      file: docker-compose.yml
+      service: ollama
+    container_name: ollama-service-gpu
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [ gpu ]
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+
+  pdf-document-layout-analysis-gpu:
+    container_name: pdf-document-layout-analysis-gpu
+    entrypoint: [ "gunicorn", "-k", "uvicorn.workers.UvicornWorker", "--chdir", "./src", "drivers.rest.app:app", "--bind", "0.0.0.0:5060", "--timeout", "10000"]
+    init: true
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BUILDER_IMAGE: ${BUILDER_IMAGE:-nvidia/cuda:12.6.0-cudnn-devel-ubuntu24.04}
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu126}
+        FORCE_CUDA: "1"
+        TORCH_CUDA_ARCH_LIST: ${TORCH_CUDA_ARCH_LIST:-6.1;7.0;7.5;8.0;8.6;8.9;9.0}
+    ports:
+      - "5060:5060"
+    depends_on:
+      ollama-gpu:
+        condition: service_healthy
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [ gpu ]
+    environment:
+      - RESTART_IF_NO_GPU=$RESTART_IF_NO_GPU
+      - OLLAMA_HOST=http://ollama-gpu:11434
+    networks:
+      - pdf-analysis-network
+
+  pdf-document-layout-analysis-gui-gpu:
+    container_name: pdf-document-layout-analysis-gui-gpu
+    entrypoint: [ "python", "./src/drivers/gradio_app.py" ]
+    init: true
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: Dockerfile.gradio
+    ports:
+      - "7860:7860"
+    depends_on:
+      ollama-gpu:
+        condition: service_healthy
+      pdf-document-layout-analysis-gpu:
+        condition: service_started
+    environment:
+      - API_BASE_URL=http://pdf-document-layout-analysis-gpu:5060
+    networks:
+      - pdf-analysis-network
+
+networks:
+  pdf-analysis-network:
+    driver: bridge

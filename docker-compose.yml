@@ -1,0 +1,43 @@
+services:
+  pipeline-runner-gui:
+    container_name: pipeline-runner-gui
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - HF_TOKEN=${HF_TOKEN}
+    ports:
+      - "7862:7862"
+    environment:
+      - HF_TOKEN=${HF_TOKEN}
+    volumes:
+      - ./layout_output:/workspace/layout_output
+      - ./input.pdf:/workspace/input.pdf
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  pipeline-runner:
+    container_name: pipeline-runner
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - HF_TOKEN=${HF_TOKEN}
+    command: ["cli"]
+    environment:
+      - HF_TOKEN=${HF_TOKEN}
+    volumes:
+      - ./layout_output:/workspace/layout_output
+      - ./input.pdf:/workspace/input.pdf
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
